@@ -61,10 +61,6 @@ _SILENT_TURN_ERRORS = frozenset(
     {"sip-no-speech", "stt-no-text-recognized", "wake-word-timeout"}
 )
 _MAX_CONSECUTIVE_ERRORS = 3
-# hangup_on_end callers want the call to end promptly once the caller has
-# stopped responding, rather than waiting through the full silent-turn
-# budget of a normal session.
-_HANGUP_ON_END_MAX_SILENT_TURNS = 1
 _ERROR_TURN_BACKOFF_SECONDS = 1.0
 _VAD_MIN_SPEECH_FRAMES = 30  # 300 ms consecutive speech
 _LISTEN_MIN_SPEECH_FRAMES = 8  # 80 ms
@@ -369,7 +365,6 @@ class AssistBridge(AudioSink):
         turn_tone_media: str | None = None,
         processing_tone: bool = False,
         processing_tone_media: str | None = None,
-        hangup_on_end: bool = False,
         interrupt_media: bool = True,
         stop_audio_fn: Callable[..., None] | None = None,
         media_playing_fn: Callable[[], bool] | None = None,
@@ -390,10 +385,6 @@ class AssistBridge(AudioSink):
         self.sample_rate = sample_rate
         self.max_turns = max_turns
         self.max_silent_turns = max_silent_turns
-        if hangup_on_end:
-            self.max_silent_turns = min(
-                self.max_silent_turns, _HANGUP_ON_END_MAX_SILENT_TURNS
-            )
         self.barge_in = barge_in
         self.silence_seconds = silence_seconds
         self.noise_suppression = noise_suppression

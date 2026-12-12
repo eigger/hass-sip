@@ -70,7 +70,6 @@ async def test_assist_greeting_leaves_time_for_a_first_question(
         done,
         sample_rate=16000,
         initial_prompt="Greet the caller.",
-        hangup_on_end=True,
         max_turns=1,
     )
 

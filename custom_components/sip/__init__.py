@@ -702,7 +702,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             turn_tone_media=turn_tone_media,
             processing_tone=processing_tone,
             processing_tone_media=processing_tone_media,
-            hangup_on_end=hangup_on_end,
             allow_llm_hangup=allow_llm_hangup,
             interrupt_media=interrupt_media,
             stop_audio_fn=client.stop_audio,
