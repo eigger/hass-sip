@@ -68,7 +68,7 @@ _HANGUP_ON_END_MAX_SILENT_TURNS = 1
 _ERROR_TURN_BACKOFF_SECONDS = 1.0
 _VAD_MIN_SPEECH_FRAMES = 30  # 300 ms consecutive speech
 _LISTEN_MIN_SPEECH_FRAMES = 8  # 80 ms
-_SPEECH_START_TIMEOUT_SECONDS = 5.0
+_SPEECH_START_TIMEOUT_SECONDS = 15.0
 _MAX_CAPTURE_SECONDS = 60.0
 _STT_TIMEOUT_SECONDS = _MAX_CAPTURE_SECONDS + 5.0
 _DEFAULT_SILENCE_SECONDS = 0.7
@@ -264,9 +264,12 @@ class AssistAudioStream(AsyncIterable[bytes]):
         """Backward-compatible wrapper around :meth:`feed_audio`."""
         self.feed_audio(pcm_8khz, 8000)
 
-    def inject_preroll(self, pcm_16k: bytes) -> None:
-        """Queue speech already confirmed by barge-in or the turn-gap detector."""
+    def inject_preroll(self, pcm_16k: bytes, *, speech_confirmed: bool = False) -> None:
+        """Buffer audio from before listening and preserve confirmed barge-in."""
         if not pcm_16k:
+            return
+        if self._vad is not None and not speech_confirmed:
+            self.feed_audio(pcm_16k, 16000)
             return
         chunk_size = 640  # 20 ms @ 16 kHz
         for offset in range(0, len(pcm_16k), chunk_size):
@@ -787,9 +790,12 @@ class AssistBridge(AudioSink):
                     if not self._running:
                         break
                 self._interrupt_media_when_ready()
+                speech_confirmed = self._post_barge_in_capture
                 preroll = self._take_preroll()
                 if preroll:
-                    self.audio_stream.inject_preroll(preroll)
+                    self.audio_stream.inject_preroll(
+                        preroll, speech_confirmed=speech_confirmed
+                    )
                 LOGGER.debug(
                     "Assist turn %d listening (conversation_id=%s, preroll=%d B)",
                     self._turn_index,

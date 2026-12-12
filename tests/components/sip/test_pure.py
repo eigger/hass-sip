@@ -5451,6 +5451,7 @@ def _assist_gap_preroll_after_tts(assist_mod, mock_ap, PET, PE, marker: bytes) -
 
     async def run():
         bridge._barge_in_preroll = bytes(320)  # First turn already has confirmed speech.
+        bridge._post_barge_in_capture = True
         bridge.start()
         for _ in range(50):
             await asyncio.sleep(0.01)
@@ -5498,7 +5499,7 @@ def test_assist_gap_preroll_skipped_when_vad_hears_no_speech():
 
 
 def test_assist_gap_preroll_kept_when_vad_hears_speech():
-    """A 100 ms-class utterance after TTS still reaches the next STT stream."""
+    """A 100 ms utterance after TTS still reaches the next STT stream."""
     assist_mod, mock_ap, PET, PE = _assist_ctx()
     original_vad = assist_mod.Vad
 
@@ -5507,7 +5508,7 @@ def test_assist_gap_preroll_kept_when_vad_hears_speech():
             return True
 
     assist_mod.Vad = lambda mode: SpeechVad()
-    marker = b"\x11\x22" * 800
+    marker = b"\x11\x22" * 1600
     try:
         preroll = _assist_gap_preroll_after_tts(assist_mod, mock_ap, PET, PE, marker)
     finally:

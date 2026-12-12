@@ -12,6 +12,16 @@ from webrtcvad import Vad
 from .common import _assist_ctx, codecs, sip_client, wait_for
 
 
+class _OvereagerVad:
+    """Report speech in every frame so tests can exercise the SIP guards."""
+
+    def __init__(self, mode):
+        pass
+
+    def is_speech(self, frame, sample_rate):
+        return True
+
+
 def _noise(random_source: random.Random, samples: int, amplitude: int) -> bytes:
     return struct.pack(
         f"<{samples}h",
@@ -43,17 +53,65 @@ async def test_assist_silent_turns_skip_recognition(monkeypatch, send_audio):
     done.assert_called_once()
 
 
+@pytest.mark.parametrize("playback_tail", [False, True])
+async def test_assist_greeting_leaves_time_for_a_first_question(
+    monkeypatch, playback_tail
+):
+    assist, pipeline, _, _ = _assist_ctx()
+    monkeypatch.setattr(assist, "Vad", _OvereagerVad)
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    elapsed = 0.0
+    monkeypatch.setattr(loop, "time", lambda: real_time() + elapsed)
+    done = MagicMock()
+    bridge = assist.AssistBridge(
+        MagicMock(),
+        MagicMock(),
+        done,
+        sample_rate=16000,
+        initial_prompt="Greet the caller.",
+        hangup_on_end=True,
+        max_turns=1,
+    )
+
+    greeting_played = asyncio.Event()
+
+    async def play_greeting(pipeline):
+        bridge._speaking = True
+        bridge._tx_wait = "tts"
+        bridge.on_playback_done()
+        greeting_played.set()
+
+    monkeypatch.setattr(bridge, "_run_initial_prompt", play_greeting)
+    bridge.start()
+    try:
+        await greeting_played.wait()
+        await wait_for(lambda: not bridge._speaking)
+        if playback_tail:
+            bridge.write(b"\x00\x10" * 160 * 5)
+            bridge.write(bytes(320 * 5))
+        await wait_for(lambda: bridge._listening)
+
+        elapsed += 6
+        await asyncio.sleep(0.01)
+        pipeline.async_pipeline_from_audio_stream.assert_not_awaited()
+        done.assert_not_called()
+
+        bridge.write(b"\x00\x12" * 160 * 10)
+        await asyncio.wait_for(bridge.session_task, 1)
+        pipeline.async_pipeline_from_audio_stream.assert_awaited_once()
+        done.assert_called_once()
+    finally:
+        bridge.close()
+
+
 @pytest.mark.parametrize(
     "end", ["silence", "no_rtp", "long_speech", "continuous_noise"]
 )
 async def test_assist_ends_stt_audio(monkeypatch, end):
     assist, pipeline, _, _ = _assist_ctx()
 
-    class OvereagerVad:
-        def is_speech(self, frame, sample_rate):
-            return True
-
-    monkeypatch.setattr(assist, "Vad", lambda mode: OvereagerVad())
+    monkeypatch.setattr(assist, "Vad", _OvereagerVad)
     chunks = []
 
     async def consume_stream(hass, *, stt_stream, audio_settings, **kwargs):
@@ -129,11 +187,7 @@ async def test_assist_stt_deadline_excludes_the_intent_stage(monkeypatch):
 def test_assist_discards_stale_turn_gap_speech(monkeypatch, end):
     assist, _, _, _ = _assist_ctx()
 
-    class OvereagerVad:
-        def is_speech(self, frame, sample_rate):
-            return True
-
-    monkeypatch.setattr(assist, "Vad", lambda mode: OvereagerVad())
+    monkeypatch.setattr(assist, "Vad", _OvereagerVad)
     clock = MagicMock(return_value=100.0)
     monkeypatch.setattr(assist, "_monotonic", clock)
     bridge = assist.AssistBridge(
@@ -154,11 +208,7 @@ async def test_assist_barge_in_rejects_playback_echo_and_accepts_caller(
 ):
     assist, _, _, _ = _assist_ctx()
 
-    class OvereagerVad:
-        def is_speech(self, frame, sample_rate):
-            return True
-
-    monkeypatch.setattr(assist, "Vad", lambda mode: OvereagerVad())
+    monkeypatch.setattr(assist, "Vad", _OvereagerVad)
     random_source = random.Random(41)
     stop_audio = MagicMock()
     bridge = assist.AssistBridge(
