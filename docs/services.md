@@ -120,7 +120,7 @@ The session ends when:
       pipeline_id: "door-lock-pipeline"
 ```
 
-SIP waits up to five seconds for caller speech before opening speech recognition. A turn without detected speech counts toward `max_silent_turns`. After speech starts, SIP sends up to 15 seconds of audio to recognition and uses `silence_seconds` to end the audio sooner during a pause. Enable `turn_tone` for an audible cue when listening begins.
+SIP waits up to five seconds for caller speech before opening speech recognition. A turn without detected speech counts toward `max_silent_turns`. After speech starts, SIP uses `silence_seconds` to end the turn during a pause. A turn with continuous detected speech sends up to 60 seconds of audio to recognition. Enable `turn_tone` for an audible cue when listening begins.
 
 ---
 

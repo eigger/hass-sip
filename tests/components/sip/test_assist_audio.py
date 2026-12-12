@@ -43,10 +43,11 @@ async def test_assist_silent_turns_skip_recognition(monkeypatch, send_audio):
     done.assert_called_once()
 
 
-@pytest.mark.parametrize("end", ["silence", "no_rtp", "continuous_noise"])
+@pytest.mark.parametrize(
+    "end", ["silence", "no_rtp", "long_speech", "continuous_noise"]
+)
 async def test_assist_ends_stt_audio(monkeypatch, end):
     assist, pipeline, _, _ = _assist_ctx()
-    monkeypatch.setattr(assist, "_MAX_CAPTURE_SECONDS", 0.5)
 
     class OvereagerVad:
         def is_speech(self, frame, sample_rate):
@@ -73,21 +74,29 @@ async def test_assist_ends_stt_audio(monkeypatch, end):
     await wait_for(lambda: bridge._listening)
     onset = b"\x00\x10" * 160 * 8
     bridge.write(onset)
-    if end == "silence":
-        bridge.write(bytes(160 * 2 * 100))
+    speech = onset
+    if end == "long_speech":
+        packet = b"\x00\x12" * 320
+        for _ in range(25 * 50):
+            bridge.write(packet)
+        speech += packet * (25 * 50)
     elif end == "continuous_noise":
-        bridge.write(_noise(random.Random(0), 16000 * 2, 10000))
+        noise = _noise(random.Random(0), 320, 10000)
+        for _ in range(61 * 50):
+            bridge.write(noise)
+    if end in ("silence", "long_speech"):
+        bridge.write(bytes(160 * 2 * 100))
 
     await asyncio.wait_for(bridge.session_task, 1)
     pipeline.async_pipeline_from_audio_stream.assert_awaited_once()
     captured = b"".join(chunks)
-    assert captured.startswith(onset)
     if end == "continuous_noise":
-        assert len(captured) == 16000
+        assert captured.startswith(onset)
+        assert len(captured) == 60 * 16000 * 2
     elif end == "no_rtp":
-        assert captured == onset
+        assert captured == speech
     else:
-        assert captured[len(onset) :] == bytes(16000 * 2 // 10)
+        assert captured == speech + bytes(16000 * 2 // 10)
 
 
 async def test_assist_stt_deadline_excludes_the_intent_stage(monkeypatch):
