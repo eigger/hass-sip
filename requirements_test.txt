@@ -4,3 +4,5 @@
 # listed separately. Pinning homeassistant here does not declare or raise the
 # minimum supported HA (hacs.json); see requirements_test_min.txt.
 pytest-homeassistant-custom-component==0.13.375
+audioop-lts==0.2.2
+webrtcvad-wheels==2.0.14.post1

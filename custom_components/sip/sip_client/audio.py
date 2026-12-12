@@ -103,6 +103,9 @@ class AudioSink(ABC):
     @abstractmethod
     def write(self, pcm_le: bytes) -> None: ...
 
+    def write_playback(self, pcm_le: bytes) -> None:
+        """Optionally observe the PCM sent to the caller."""
+
     def close(self) -> None:  # optional
         ...
 
@@ -152,6 +155,13 @@ class TeeSink(AudioSink):
                 sink.write(pcm_le)
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("Audio sink error")
+
+    def write_playback(self, pcm_le: bytes) -> None:
+        for sink in list(self._sinks):
+            try:
+                sink.write_playback(pcm_le)
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("Playback reference sink error")
 
     def close(self) -> None:
         for sink in list(self._sinks):

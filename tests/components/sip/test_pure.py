@@ -4264,7 +4264,7 @@ def test_assist_initial_prompt_barge_in_becomes_first_turn_preroll():
     mock_tts = _assist_ctx()[0].tts
     original_get_stream = mock_tts.async_get_stream.return_value
     original_min = assist_mod._VAD_MIN_SPEECH_FRAMES
-    original_micro_vad = assist_mod.MicroVad
+    original_vad = assist_mod.Vad
     preroll_queue_sizes = []
     play_source = MagicMock()
     stop_audio = MagicMock()
@@ -4274,8 +4274,8 @@ def test_assist_initial_prompt_barge_in_becomes_first_turn_preroll():
     )
 
     class StubVad:
-        def Process10ms(self, frame: bytes) -> float:
-            return 0.9
+        def is_speech(self, frame: bytes, sample_rate: int) -> bool:
+            return True
 
     async def stream_result():
         yield b"RIFF...."
@@ -4289,7 +4289,7 @@ def test_assist_initial_prompt_barge_in_becomes_first_turn_preroll():
 
     mock_ap.async_pipeline_from_audio_stream.reset_mock()
     mock_ap.async_pipeline_from_audio_stream.side_effect = mock_audio_pipeline
-    assist_mod.MicroVad = lambda: StubVad()
+    assist_mod.Vad = lambda mode: StubVad()
     assist_mod._VAD_MIN_SPEECH_FRAMES = 2
 
     async def run():
@@ -4326,7 +4326,7 @@ def test_assist_initial_prompt_barge_in_becomes_first_turn_preroll():
     finally:
         mock_tts.async_get_stream.return_value = original_get_stream
         assist_mod._VAD_MIN_SPEECH_FRAMES = original_min
-        assist_mod.MicroVad = original_micro_vad
+        assist_mod.Vad = original_vad
         assist_mod._BARGE_IN_VAD_GRACE_SECONDS = original_grace
 
     stop_audio.assert_called_once_with(flush=True)
@@ -5051,14 +5051,14 @@ def test_assist_tts_failure_signals_playback_done():
 def test_assist_barge_in_triggers_stop_and_preroll():
     assist_mod, _, _, _ = _assist_ctx()
     original_min = assist_mod._VAD_MIN_SPEECH_FRAMES
-    original_micro_vad = assist_mod.MicroVad
+    original_vad = assist_mod.Vad
     assist_mod._VAD_MIN_SPEECH_FRAMES = 2
 
     class _StubVad:
-        def Process10ms(self, frame: bytes) -> float:
-            return 0.9
+        def is_speech(self, frame: bytes, sample_rate: int) -> bool:
+            return True
 
-    assist_mod.MicroVad = lambda: _StubVad()
+    assist_mod.Vad = lambda mode: _StubVad()
     try:
         stop_calls = []
         bridge = assist_mod.AssistBridge(
@@ -5078,18 +5078,18 @@ def test_assist_barge_in_triggers_stop_and_preroll():
         assert bridge._post_barge_in_capture
     finally:
         assist_mod._VAD_MIN_SPEECH_FRAMES = original_min
-        assist_mod.MicroVad = original_micro_vad
+        assist_mod.Vad = original_vad
 
 
 def test_assist_barge_in_vad_waits_for_echo_canceller_grace_period():
     assist_mod, _, _, _ = _assist_ctx()
-    original_micro_vad = assist_mod.MicroVad
+    original_vad = assist_mod.Vad
 
     class _StubVad:
-        def Process10ms(self, frame: bytes) -> float:
-            return 0.9
+        def is_speech(self, frame: bytes, sample_rate: int) -> bool:
+            return True
 
-    assist_mod.MicroVad = lambda: _StubVad()
+    assist_mod.Vad = lambda mode: _StubVad()
     try:
         bridge = assist_mod.AssistBridge(
             MagicMock(),
@@ -5106,7 +5106,7 @@ def test_assist_barge_in_vad_waits_for_echo_canceller_grace_period():
         assert bridge._post_barge_in_capture is False
         assert bridge._vad_speech_frames == 0
     finally:
-        assist_mod.MicroVad = original_micro_vad
+        assist_mod.Vad = original_vad
 
 
 def test_assist_barge_in_grace_starts_at_first_reply_frame():
@@ -5158,14 +5158,14 @@ def test_assist_end_cue_handover_arms_barge_in_grace():
 
 def test_assist_barge_in_resumes_after_grace_and_keeps_grace_audio():
     assist_mod, _, _, _ = _assist_ctx()
-    original_micro_vad = assist_mod.MicroVad
+    original_vad = assist_mod.Vad
     original_min = assist_mod._VAD_MIN_SPEECH_FRAMES
 
     class _StubVad:
-        def Process10ms(self, frame: bytes) -> float:
-            return 0.9
+        def is_speech(self, frame: bytes, sample_rate: int) -> bool:
+            return True
 
-    assist_mod.MicroVad = lambda: _StubVad()
+    assist_mod.Vad = lambda mode: _StubVad()
     assist_mod._VAD_MIN_SPEECH_FRAMES = 3
     try:
         bridge = assist_mod.AssistBridge(
@@ -5210,13 +5210,13 @@ def test_assist_barge_in_resumes_after_grace_and_keeps_grace_audio():
         assert len(bridge2._barge_in_preroll) <= assist_mod._PREROLL_MAX_BYTES
     finally:
         assist_mod._VAD_MIN_SPEECH_FRAMES = original_min
-        assist_mod.MicroVad = original_micro_vad
+        assist_mod.Vad = original_vad
 
 
-def test_assist_barge_in_disabled_without_micro_vad():
+def test_assist_barge_in_disabled_without_webrtc_vad():
     assist_mod, _, _, _ = _assist_ctx()
-    original_micro_vad = assist_mod.MicroVad
-    assist_mod.MicroVad = None
+    original_vad = assist_mod.Vad
+    assist_mod.Vad = None
     try:
         stop_calls = []
         bridge = assist_mod.AssistBridge(
@@ -5233,7 +5233,7 @@ def test_assist_barge_in_disabled_without_micro_vad():
             bridge.write(loud)
         assert not stop_calls
     finally:
-        assist_mod.MicroVad = original_micro_vad
+        assist_mod.Vad = original_vad
 
 
 def test_assist_barge_in_cancels_inflight_tts():
@@ -5242,14 +5242,14 @@ def test_assist_barge_in_cancels_inflight_tts():
     original_get_stream = mock_tts.async_get_stream.return_value
     original_min = assist_mod._VAD_MIN_SPEECH_FRAMES
     original_grace = assist_mod._BARGE_IN_VAD_GRACE_SECONDS
-    original_micro_vad = assist_mod.MicroVad
+    original_vad = assist_mod.Vad
     play_calls = []
 
     class _StubVad:
-        def Process10ms(self, frame: bytes) -> float:
-            return 0.9
+        def is_speech(self, frame: bytes, sample_rate: int) -> bool:
+            return True
 
-    assist_mod.MicroVad = lambda: _StubVad()
+    assist_mod.Vad = lambda mode: _StubVad()
     assist_mod._VAD_MIN_SPEECH_FRAMES = 2
     assist_mod._BARGE_IN_VAD_GRACE_SECONDS = 0
 
@@ -5281,8 +5281,12 @@ def test_assist_barge_in_cancels_inflight_tts():
 
         async def run():
             bridge.start()
-            await asyncio.sleep(0.02)
             frame = b"\x00\x01" * (assist_mod._VAD_FRAME_BYTES // 2)
+            await asyncio.sleep(0)
+            for _ in range(assist_mod._LISTEN_MIN_SPEECH_FRAMES):
+                bridge.write(frame)
+            await asyncio.sleep(0)
+            assert bridge._speaking
             for _ in range(5):
                 bridge.write(frame)
             if bridge.session_task:
@@ -5293,20 +5297,20 @@ def test_assist_barge_in_cancels_inflight_tts():
     finally:
         assist_mod._VAD_MIN_SPEECH_FRAMES = original_min
         assist_mod._BARGE_IN_VAD_GRACE_SECONDS = original_grace
-        assist_mod.MicroVad = original_micro_vad
+        assist_mod.Vad = original_vad
         mock_tts.async_get_stream.return_value = original_get_stream
 
 
 def test_assist_post_barge_in_capture_extends_preroll():
     assist_mod, _, _, _ = _assist_ctx()
     original_min = assist_mod._VAD_MIN_SPEECH_FRAMES
-    original_micro_vad = assist_mod.MicroVad
+    original_vad = assist_mod.Vad
 
     class _StubVad:
-        def Process10ms(self, frame: bytes) -> float:
-            return 0.9
+        def is_speech(self, frame: bytes, sample_rate: int) -> bool:
+            return True
 
-    assist_mod.MicroVad = lambda: _StubVad()
+    assist_mod.Vad = lambda mode: _StubVad()
     assist_mod._VAD_MIN_SPEECH_FRAMES = 2
     try:
         bridge = assist_mod.AssistBridge(
@@ -5326,7 +5330,7 @@ def test_assist_post_barge_in_capture_extends_preroll():
         assert bridge._ring_buffer
     finally:
         assist_mod._VAD_MIN_SPEECH_FRAMES = original_min
-        assist_mod.MicroVad = original_micro_vad
+        assist_mod.Vad = original_vad
 
 
 def test_assist_preroll_injected_into_stream():
@@ -5446,6 +5450,7 @@ def _assist_gap_preroll_after_tts(assist_mod, mock_ap, PET, PE, marker: bytes) -
     )
 
     async def run():
+        bridge._barge_in_preroll = bytes(320)  # First turn already has confirmed speech.
         bridge.start()
         for _ in range(50):
             await asyncio.sleep(0.01)
@@ -5459,10 +5464,14 @@ def _assist_gap_preroll_after_tts(assist_mod, mock_ap, PET, PE, marker: bytes) -
             await asyncio.wait_for(bridge.session_task, timeout=3)
 
     try:
-        asyncio.run(run())
+        with patch.object(assist_mod, "_SPEECH_START_TIMEOUT_SECONDS", 0.05):
+            asyncio.run(run())
     finally:
         mock_tts.async_get_stream.return_value = original_get_stream
 
+    if len(streams) == 1:
+        assert bridge._turn_error == "sip-no-speech"
+        return b""
     assert len(streams) == 2
     chunks = []
     while not streams[1].queue.empty():
@@ -5473,36 +5482,36 @@ def _assist_gap_preroll_after_tts(assist_mod, mock_ap, PET, PE, marker: bytes) -
 def test_assist_gap_preroll_skipped_when_vad_hears_no_speech():
     """Speakerphone echo of TTS must not become the next command."""
     assist_mod, mock_ap, PET, PE = _assist_ctx()
-    original_micro_vad = assist_mod.MicroVad
+    original_vad = assist_mod.Vad
 
     class SilentVad:
-        def Process10ms(self, frame: bytes) -> float:
-            return 0.0
+        def is_speech(self, frame: bytes, sample_rate: int) -> bool:
+            return False
 
-    assist_mod.MicroVad = lambda: SilentVad()
+    assist_mod.Vad = lambda mode: SilentVad()
     marker = b"\x11\x22" * 800
     try:
         preroll = _assist_gap_preroll_after_tts(assist_mod, mock_ap, PET, PE, marker)
     finally:
-        assist_mod.MicroVad = original_micro_vad
+        assist_mod.Vad = original_vad
     assert marker not in preroll
 
 
 def test_assist_gap_preroll_kept_when_vad_hears_speech():
     """A 100 ms-class utterance after TTS still reaches the next STT stream."""
     assist_mod, mock_ap, PET, PE = _assist_ctx()
-    original_micro_vad = assist_mod.MicroVad
+    original_vad = assist_mod.Vad
 
     class SpeechVad:
-        def Process10ms(self, frame: bytes) -> float:
-            return 0.9
+        def is_speech(self, frame: bytes, sample_rate: int) -> bool:
+            return True
 
-    assist_mod.MicroVad = lambda: SpeechVad()
+    assist_mod.Vad = lambda mode: SpeechVad()
     marker = b"\x11\x22" * 800
     try:
         preroll = _assist_gap_preroll_after_tts(assist_mod, mock_ap, PET, PE, marker)
     finally:
-        assist_mod.MicroVad = original_micro_vad
+        assist_mod.Vad = original_vad
     assert marker in preroll
 
 

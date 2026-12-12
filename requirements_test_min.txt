@@ -3,3 +3,5 @@
 # homeassistant==2026.10.0 (PyPI metadata).
 homeassistant==2026.10.0
 pytest-homeassistant-custom-component==0.13.371
+audioop-lts==0.2.2
+webrtcvad-wheels==2.0.14.post1

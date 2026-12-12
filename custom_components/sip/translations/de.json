@@ -293,11 +293,11 @@
         },
         "barge_in": {
           "name": "Unterbrechen",
-          "description": "TTS-Antworten durch Sprechen unterbrechen (benötigt pymicro_vad; Standard false; kann bei Freisprecheinrichtungen ohne Echokompensation selbst auslösen)."
+          "description": "Anrufende können die Sprachausgabe durch Sprechen unterbrechen. SIP filtert Wiedergabeechos, bevor WebRTC VAD Sprache erkennt. Standard: false."
         },
         "silence_seconds": {
           "name": "Stille-Zeitlimit",
-          "description": "Sekunden Stille, die einen Sprachbefehl beenden. Assist verwendet standardmäßig 0,7; Telefonleitungen benötigen meist 1,0-1,5, damit Anrufer nicht mitten im Satz abgeschnitten werden."
+          "description": "Dauer der Sprechpause in Sekunden, nach der ein Sprachbefehl endet. Standard: 0,7."
         },
         "noise_suppression": {
           "name": "Rauschunterdrückung",

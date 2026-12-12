@@ -357,7 +357,7 @@ action:
 
 > Trigger on the `sip_incoming_call` event rather than `binary_sensor.phone_line_active`: the sensor turns on for **any** call, including calls the extension places itself (e.g. `sip.dial`), which would answer and start Assist on your own outbound call.
 
-On a noisy or narrowband (G.711) line, the assistant may react to line noise or a breath before the caller speaks. Raise `silence_seconds` and enable `noise_suppression` to compensate:
+On a noisy or narrowband (G.711) line, enable `noise_suppression` to clean up the audio sent to speech recognition. Increase `silence_seconds` to give callers more time to pause mid-sentence.
 
 ```yaml
   - service: sip.start_assist

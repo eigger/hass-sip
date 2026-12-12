@@ -128,6 +128,7 @@ class RtpSession:
         self._rx_dtmf_pt_warned = False
 
         self.on_audio: Callable[[bytes], None] | None = None
+        self.on_tx_audio: Callable[[bytes], None] | None = None
         self.on_dtmf: Callable[[str], None] | None = None
         self.on_media_timeout: Callable[[], None] | None = None
         self.media_timeout: float = 30.0
@@ -388,6 +389,12 @@ class RtpSession:
         self._seq += 1
         self._timestamp += self._ts_increment
         self._first_packet = False
+        if (
+            self.on_tx_audio is not None
+            and self._transport is not None
+            and self._remote is not None
+        ):
+            self.on_tx_audio(frame)
 
     def _send_dtmf_packet(self) -> None:
         if not self._dtmf_active:

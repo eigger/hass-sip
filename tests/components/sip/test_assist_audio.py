@@ -1,0 +1,196 @@
+"""SIP Assist speech boundaries and RTP playback echo regressions."""
+
+import asyncio
+import audioop
+import random
+import struct
+from unittest.mock import MagicMock
+
+import pytest
+from webrtcvad import Vad
+
+from .common import _assist_ctx, codecs, sip_client, wait_for
+
+
+def _noise(random_source: random.Random, samples: int, amplitude: int) -> bytes:
+    return struct.pack(
+        f"<{samples}h",
+        *(random_source.randint(-amplitude, amplitude) for _ in range(samples)),
+    )
+
+
+@pytest.mark.parametrize("send_audio", ["no_rtp", "silence", "line_noise"])
+async def test_assist_silent_turns_skip_recognition(monkeypatch, send_audio):
+    assist, pipeline, _, _ = _assist_ctx()
+    monkeypatch.setattr(assist, "Vad", Vad)
+    monkeypatch.setattr(assist, "_SPEECH_START_TIMEOUT_SECONDS", 0.04)
+    done = MagicMock()
+    bridge = assist.AssistBridge(
+        MagicMock(), MagicMock(), done, sample_rate=16000, max_silent_turns=2
+    )
+    bridge.start()
+    random_source = random.Random(0)
+    for turn in (1, 2):
+        await wait_for(lambda: bridge._turn_index == turn and bridge._listening)
+        if send_audio == "silence":
+            bridge.write(bytes(16000 * 2))
+        elif send_audio == "line_noise":
+            bridge.write(_noise(random_source, 16000, 700))
+
+    await asyncio.wait_for(bridge.session_task, 1)
+    pipeline.async_pipeline_from_audio_stream.assert_not_awaited()
+    assert bridge._turn_index == 2
+    done.assert_called_once()
+
+
+@pytest.mark.parametrize("end", ["silence", "no_rtp", "continuous_noise"])
+async def test_assist_ends_stt_audio(monkeypatch, end):
+    assist, pipeline, _, _ = _assist_ctx()
+    monkeypatch.setattr(assist, "_MAX_CAPTURE_SECONDS", 0.5)
+
+    class OvereagerVad:
+        def is_speech(self, frame, sample_rate):
+            return True
+
+    monkeypatch.setattr(assist, "Vad", lambda mode: OvereagerVad())
+    chunks = []
+
+    async def consume_stream(hass, *, stt_stream, audio_settings, **kwargs):
+        assert audio_settings.is_vad_enabled is False
+        async for chunk in stt_stream:
+            chunks.append(chunk)
+
+    pipeline.async_pipeline_from_audio_stream.side_effect = consume_stream
+    bridge = assist.AssistBridge(
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        sample_rate=16000,
+        max_turns=1,
+        silence_seconds=0.1,
+    )
+    bridge.start()
+    await wait_for(lambda: bridge._listening)
+    onset = b"\x00\x10" * 160 * 8
+    bridge.write(onset)
+    if end == "silence":
+        bridge.write(bytes(160 * 2 * 100))
+    elif end == "continuous_noise":
+        bridge.write(_noise(random.Random(0), 16000 * 2, 10000))
+
+    await asyncio.wait_for(bridge.session_task, 1)
+    pipeline.async_pipeline_from_audio_stream.assert_awaited_once()
+    captured = b"".join(chunks)
+    assert captured.startswith(onset)
+    if end == "continuous_noise":
+        assert len(captured) == 16000
+    elif end == "no_rtp":
+        assert captured == onset
+    else:
+        assert captured[len(onset) :] == bytes(16000 * 2 // 10)
+
+
+async def test_assist_stt_deadline_excludes_the_intent_stage(monkeypatch):
+    assist, pipeline, events, event = _assist_ctx()
+    monkeypatch.setattr(assist, "_STT_TIMEOUT_SECONDS", 0.02)
+    monkeypatch.setattr(assist, "_ERROR_TURN_BACKOFF_SECONDS", 0)
+    turns = 0
+
+    async def recognize(hass, *, event_callback, **kwargs):
+        nonlocal turns
+        turns += 1
+        if turns == 1:
+            await asyncio.Event().wait()
+        else:
+            event_callback(event(events.STT_END, {"stt_output": {"text": "hello"}}))
+            await asyncio.sleep(0.04)
+            event_callback(event(events.INTENT_END, {"intent_output": {}}))
+
+    pipeline.async_pipeline_from_audio_stream.side_effect = recognize
+    done = MagicMock()
+    bridge = assist.AssistBridge(MagicMock(), MagicMock(), done, max_turns=2)
+    bridge.start()
+    await asyncio.wait_for(bridge.session_task, 1)
+    assert bridge._turn_error is None
+    assert turns == 2
+    done.assert_called_once()
+
+
+@pytest.mark.parametrize("end", ["quiet_packets", "no_rtp"])
+def test_assist_discards_stale_turn_gap_speech(monkeypatch, end):
+    assist, _, _, _ = _assist_ctx()
+
+    class OvereagerVad:
+        def is_speech(self, frame, sample_rate):
+            return True
+
+    monkeypatch.setattr(assist, "Vad", lambda mode: OvereagerVad())
+    clock = MagicMock(return_value=100.0)
+    monkeypatch.setattr(assist, "_monotonic", clock)
+    bridge = assist.AssistBridge(
+        MagicMock(), MagicMock(), MagicMock(), sample_rate=16000
+    )
+    bridge.write(b"\x00\x10" * 160 * 8)
+    if end == "quiet_packets":
+        bridge.write(bytes(16000))
+    else:
+        clock.return_value += 1
+
+    assert bridge._take_preroll() == b""
+
+
+@pytest.mark.parametrize("codec", [codecs.DEFAULT, codecs.G722])
+async def test_assist_barge_in_rejects_playback_echo_and_accepts_caller(
+    monkeypatch, codec
+):
+    assist, _, _, _ = _assist_ctx()
+
+    class OvereagerVad:
+        def is_speech(self, frame, sample_rate):
+            return True
+
+    monkeypatch.setattr(assist, "Vad", lambda mode: OvereagerVad())
+    random_source = random.Random(41)
+    stop_audio = MagicMock()
+    bridge = assist.AssistBridge(
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        sample_rate=codec.sample_rate,
+        barge_in=True,
+        stop_audio_fn=stop_audio,
+    )
+    client = sip_client.SipClient(sip_client.SipConfig(server="pbx.example"))
+    client.add_sink(bridge)
+    client.rtp.set_codec(codec)
+    client.rtp.set_remote("127.0.0.1", 1234)
+    client.rtp._transport = MagicMock()
+    bridge._speaking = True
+    bridge._tts_armed_at = assist._monotonic() - 3
+
+    frame_bytes = codec.pcm_frame_bytes
+    frames = [_noise(random_source, frame_bytes // 2, 12000) for _ in range(55)]
+    encode = codec.new_encoder()
+    decode = codec.new_decoder()
+    for frame_index, frame in enumerate(frames):
+        client.rtp._send_audio_packet(frame)
+        if frame_index < 5:
+            continue
+        # Add a sub-frame, odd-sample delay, with attenuation at the speaker.
+        previous, current = frames[frame_index - 5 : frame_index - 3]
+        echo = audioop.mul((previous + current)[6 : frame_bytes + 6], 2, 0.35)
+        if frame_index <= 30:
+            incoming = echo
+        else:
+            incoming = audioop.add(
+                echo, _noise(random_source, frame_bytes // 2, 9000), 2
+            )
+        if codec is codecs.DEFAULT:
+            incoming = decode(encode(incoming))
+        client._on_rx_audio(incoming)
+        if frame_index == 30:
+            stop_audio.assert_not_called()
+            assert not any(bridge._ring_buffer)
+
+    stop_audio.assert_called_once_with(flush=True)
+    assert bridge._barge_in_preroll
