@@ -41,6 +41,7 @@ from .assist_audio import (
 from .const import (
     ASSIST_HANGUP_MERGED_TOOL_NAME,
     ASSIST_HANGUP_TOOL_NAME,
+    DEFAULT_MAX_UTTERANCE_SECONDS,
     LOGGER,
 )
 from .helpers import async_resolve_playback_url, get_ffmpeg_bin
@@ -64,8 +65,7 @@ _ERROR_TURN_BACKOFF_SECONDS = 1.0
 _VAD_MIN_SPEECH_FRAMES = 30  # 300 ms consecutive speech
 _LISTEN_MIN_SPEECH_FRAMES = 8  # 80 ms
 _SPEECH_START_TIMEOUT_SECONDS = 15.0
-_MAX_CAPTURE_SECONDS = 60.0
-_STT_TIMEOUT_SECONDS = _MAX_CAPTURE_SECONDS + 5.0
+_STT_TIMEOUT_SECONDS = DEFAULT_MAX_UTTERANCE_SECONDS + 5.0
 _DEFAULT_SILENCE_SECONDS = 0.7
 _BARGE_IN_VAD_GRACE_SECONDS = 2.0
 _monotonic = time.monotonic  # patched in tests without touching the event loop
@@ -184,13 +184,19 @@ def _intent_speech(intent_output: dict) -> str:
 
 
 class AssistAudioStream(AsyncIterable[bytes]):
-    """Buffer caller speech and yield a bounded 16 kHz audio stream."""
+    """Buffer caller speech and yield a 16 kHz audio stream."""
 
-    def __init__(self, silence_seconds: float = _DEFAULT_SILENCE_SECONDS) -> None:
+    def __init__(
+        self,
+        silence_seconds: float = _DEFAULT_SILENCE_SECONDS,
+        max_utterance_seconds: int = DEFAULT_MAX_UTTERANCE_SECONDS,
+    ) -> None:
         """Initialize the audio stream."""
         self.queue: asyncio.Queue[bytes] = asyncio.Queue()
         self._vad = SpeechDetector(Vad(2)) if Vad is not None else None
         self._silence_seconds = silence_seconds
+        self._max_utterance_seconds = max_utterance_seconds
+        self._capture_limit_bytes = max_utterance_seconds * _PREROLL_BYTES_PER_SECOND
         self._speech_started = asyncio.Event()
         self._preroll: deque[bytes] = deque(
             maxlen=_PREROLL_MAX_BYTES // _VAD_FRAME_BYTES
@@ -199,9 +205,10 @@ class AssistAudioStream(AsyncIterable[bytes]):
         self._speech_frames = 0
         self._quiet_frames = 0
         self._captured_bytes = 0
-        self._capture_deadline = 0.0
+        self._capture_deadline = math.inf
         self._last_speech_at = 0.0
         self._end_handle: asyncio.TimerHandle | None = None
+        self._end_callback: Callable[[], None] | None = None
         self._closed = False
 
     async def wait_for_speech(self, deadline: float) -> bool:
@@ -222,7 +229,7 @@ class AssistAudioStream(AsyncIterable[bytes]):
             return
         pcm = _upsample_pcm(pcm_le, sample_rate)
         if self._vad is None:
-            self.queue.put_nowait(pcm)
+            self._queue_capture(pcm)
             return
 
         self._pending.extend(pcm)
@@ -234,26 +241,31 @@ class AssistAudioStream(AsyncIterable[bytes]):
                 self._preroll.append(frame)
                 self._speech_frames = self._speech_frames + 1 if speech else 0
                 if self._speech_frames >= _LISTEN_MIN_SPEECH_FRAMES:
-                    preroll = b"".join(self._preroll)
-                    self._captured_bytes = len(preroll)
-                    self.queue.put_nowait(preroll)
                     self._start_capture()
+                    self._queue_capture(b"".join(self._preroll))
                     self._preroll.clear()
                 continue
 
-            self.queue.put_nowait(frame)
-            self._captured_bytes += len(frame)
+            self._queue_capture(frame)
             if speech:
                 self._quiet_frames = 0
                 self._last_speech_at = asyncio.get_running_loop().time()
             else:
                 self._quiet_frames += 1
-            if (
-                self._quiet_frames * VAD_FRAME_SECONDS >= self._silence_seconds
-                or self._captured_bytes
-                >= _MAX_CAPTURE_SECONDS * _PREROLL_BYTES_PER_SECOND
-            ):
+            if self._quiet_frames * VAD_FRAME_SECONDS >= self._silence_seconds:
                 self.close()
+
+    def _queue_capture(self, pcm: bytes) -> None:
+        if not pcm:
+            return
+        if not self._capture_limit_bytes:
+            self.queue.put_nowait(pcm)
+            return
+        remaining = self._capture_limit_bytes - self._captured_bytes
+        self.queue.put_nowait(pcm[:remaining])
+        self._captured_bytes += min(remaining, len(pcm))
+        if self._captured_bytes == self._capture_limit_bytes:
+            self.close()
 
     def feed_audio_8khz(self, pcm_8khz: bytes) -> None:
         """Backward-compatible wrapper around :meth:`feed_audio`."""
@@ -261,23 +273,28 @@ class AssistAudioStream(AsyncIterable[bytes]):
 
     def inject_preroll(self, pcm_16k: bytes, *, speech_confirmed: bool = False) -> None:
         """Buffer audio from before listening and preserve confirmed barge-in."""
-        if not pcm_16k:
+        if not pcm_16k or self._closed:
             return
         if self._vad is not None and not speech_confirmed:
             self.feed_audio(pcm_16k, 16000)
             return
+        if self._capture_limit_bytes:
+            # Keep the most recent speech when barge-in preroll exceeds the cap.
+            pcm_16k = pcm_16k[-self._capture_limit_bytes :]
+        if self._vad is not None:
+            self._start_capture()
         chunk_size = 640  # 20 ms @ 16 kHz
         for offset in range(0, len(pcm_16k), chunk_size):
-            self.queue.put_nowait(pcm_16k[offset : offset + chunk_size])
-        if self._vad is not None:
-            self._captured_bytes = len(pcm_16k)
-            self._start_capture()
+            self._queue_capture(pcm_16k[offset : offset + chunk_size])
 
     def _start_capture(self) -> None:
+        if self._closed:
+            return
         loop = asyncio.get_running_loop()
         self._speech_started.set()
         self._last_speech_at = loop.time()
-        self._capture_deadline = self._last_speech_at + _MAX_CAPTURE_SECONDS
+        if self._max_utterance_seconds:
+            self._capture_deadline = self._last_speech_at + self._max_utterance_seconds
         self._end_capture_if_due()
 
     def _end_capture_if_due(self) -> None:
@@ -286,10 +303,20 @@ class AssistAudioStream(AsyncIterable[bytes]):
         deadline = self._capture_deadline
         if self._vad is not None:
             deadline = min(deadline, self._last_speech_at + self._silence_seconds)
+        if deadline == math.inf:
+            return
         if loop.time() >= deadline:
             self.close()
         else:
             self._end_handle = loop.call_at(deadline, self._end_capture_if_due)
+
+    def set_end_callback(self, callback: Callable[[], None] | None) -> None:
+        """Set a callback for the end of capture, including an existing EOF."""
+        if self._closed:
+            if callback is not None:
+                callback()
+            return
+        self._end_callback = callback
 
     def close(self) -> None:
         """Stop accepting audio and end iteration after queued audio drains."""
@@ -302,6 +329,9 @@ class AssistAudioStream(AsyncIterable[bytes]):
         self._pending.clear()
         self._preroll.clear()
         self.queue.put_nowait(b"")
+        callback, self._end_callback = self._end_callback, None
+        if callback is not None:
+            callback()
 
     def __aiter__(self) -> AssistAudioStream:
         """Return the iterator."""
@@ -359,6 +389,7 @@ class AssistBridge(AudioSink):
         max_silent_turns: int = 2,
         barge_in: bool = False,
         silence_seconds: float | None = None,
+        max_utterance_seconds: int = DEFAULT_MAX_UTTERANCE_SECONDS,
         noise_suppression: int = 0,
         turn_tone: bool = False,
         turn_tone_media: str | None = None,
@@ -386,6 +417,7 @@ class AssistBridge(AudioSink):
         self.max_silent_turns = max_silent_turns
         self.barge_in = barge_in
         self.silence_seconds = silence_seconds
+        self.max_utterance_seconds = max_utterance_seconds
         self.noise_suppression = noise_suppression
         self.turn_tone = turn_tone
         self.turn_tone_media = turn_tone_media
@@ -411,7 +443,7 @@ class AssistBridge(AudioSink):
             LOGGER.warning("WebRTC VAD unavailable; barge-in disabled for this session")
             self.barge_in = False
 
-        self.audio_stream = AssistAudioStream()
+        self.audio_stream = self._new_audio_stream()
         self.session_task: asyncio.Task | None = None
         self._running = True
         self._listening = False
@@ -719,6 +751,9 @@ class AssistBridge(AudioSink):
             return _DEFAULT_SILENCE_SECONDS
         return self.silence_seconds
 
+    def _new_audio_stream(self) -> AssistAudioStream:
+        return AssistAudioStream(self._silence_timeout, self.max_utterance_seconds)
+
     def _reset_barge_in_state(self) -> None:
         self._vad_pending.clear()
         self._vad_speech_frames = 0
@@ -744,13 +779,15 @@ class AssistBridge(AudioSink):
             audio_settings = self._build_audio_settings()
             LOGGER.info(
                 "Starting Voice Assist session (pipeline_id=%s, sample_rate=%d, "
-                "barge_in=%s, silence_seconds=%s, noise_suppression=%d, "
+                "barge_in=%s, silence_seconds=%s, max_utterance_seconds=%d, "
+                "noise_suppression=%d, "
                 "turn_tone=%s, processing_tone=%s, "
                 "initial_prompt=%s, system_prompt=%s)",
                 pipeline.id,
                 self.sample_rate,
                 self.barge_in,
                 self.silence_seconds if self.silence_seconds is not None else "default",
+                self.max_utterance_seconds,
                 self.noise_suppression,
                 self.turn_tone,
                 self.processing_tone,
@@ -768,7 +805,7 @@ class AssistBridge(AudioSink):
                     return
 
             while self._running:
-                self.audio_stream = AssistAudioStream(self._silence_timeout)
+                self.audio_stream = self._new_audio_stream()
                 self._turn_error = None
                 self._continue_conversation = False
                 self._turn_index = turns + 1
@@ -894,7 +931,7 @@ class AssistBridge(AudioSink):
                 return
 
             self.audio_stream.close()
-            self.audio_stream = AssistAudioStream(self._silence_timeout)
+            self.audio_stream = self._new_audio_stream()
             self._turn_error = None
 
     async def _run_audio_pipeline(
@@ -904,16 +941,29 @@ class AssistBridge(AudioSink):
         audio_settings: AudioSettings | None,
     ) -> None:
         """Bound STT even if the provider stalls after or during input."""
-        timeout = asyncio.timeout(_STT_TIMEOUT_SECONDS)
+        stream = self.audio_stream
+        duration: float | None = None
+        if self.max_utterance_seconds:
+            # Allow extra capture time without reducing the provider's budget
+            # for calls with a shorter configured utterance limit.
+            duration = _STT_TIMEOUT_SECONDS + max(
+                0, self.max_utterance_seconds - DEFAULT_MAX_UTTERANCE_SECONDS
+            )
+        timeout = asyncio.timeout(duration)
         self._stt_timeout = timeout
         try:
             async with timeout:
+                if duration is None:
+                    loop = asyncio.get_running_loop()
+                    stream.set_end_callback(
+                        lambda: timeout.reschedule(loop.time() + _STT_TIMEOUT_SECONDS)
+                    )
                 await async_pipeline_from_audio_stream(
                     self.hass,
                     context=self._context,
                     event_callback=self._on_pipeline_event,
                     stt_metadata=stt_metadata,
-                    stt_stream=self.audio_stream,
+                    stt_stream=stream,
                     pipeline_id=pipeline_id,
                     conversation_id=self._conversation_id,
                     audio_settings=audio_settings,
@@ -930,6 +980,7 @@ class AssistBridge(AudioSink):
                 "Assist turn %d: speech recognition timed out", self._turn_index
             )
         finally:
+            stream.set_end_callback(None)
             self._stt_timeout = None
 
     async def _run_initial_prompt(self, pipeline) -> None:

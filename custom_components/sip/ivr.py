@@ -63,6 +63,7 @@ ASSIST_OPTION_FIELDS: dict[Any, Any] = {
     vol.Optional("silence_seconds"): vol.All(
         vol.Coerce(float), vol.Range(min=0.3, max=5.0)
     ),
+    vol.Optional("max_utterance_seconds"): vol.All(vol.Coerce(int), vol.Range(min=0)),
     vol.Optional("noise_suppression"): vol.All(
         vol.Coerce(int), vol.Range(min=0, max=4)
     ),

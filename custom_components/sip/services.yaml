@@ -260,6 +260,17 @@ start_assist:
           step: 0.1
           unit_of_measurement: s
           mode: box
+    max_utterance_seconds:
+      name: Maximum utterance length
+      description: Maximum seconds of audio captured per utterance. Set to 0 to disable the limit.
+      required: false
+      default: 60
+      selector:
+        number:
+          min: 0
+          step: 1
+          unit_of_measurement: s
+          mode: box
     noise_suppression:
       name: Noise suppression
       description: Noise suppression level applied to caller audio (0 = off, 4 = max). Helps on noisy narrowband G.711 lines.

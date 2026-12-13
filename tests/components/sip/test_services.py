@@ -79,6 +79,7 @@ async def test_start_assist_forwards_prompts(
             "conversation_id": "existing-conversation",
             "initial_prompt": "Greet the caller",
             "system_prompt": "Keep answers concise",
+            "max_utterance_seconds": 0,
         },
     )
 
@@ -87,6 +88,7 @@ async def test_start_assist_forwards_prompts(
     assert kwargs["conversation_id"] == "existing-conversation"
     assert kwargs["initial_prompt"] == "Greet the caller"
     assert kwargs["system_prompt"] == "Keep answers concise"
+    assert kwargs["max_utterance_seconds"] == 0
     assert kwargs["allow_llm_hangup"] is False
     assert kwargs["interrupt_media"] is True
     # The bridge runs as the account's Assist system user on the SIP device.

@@ -245,6 +245,91 @@ async def test_assist_ends_stt_audio(monkeypatch, end):
         assert captured == speech + bytes(16000 * 2 // 10)
 
 
+@pytest.mark.parametrize("max_utterance_seconds", [0, 2, 90])
+async def test_assist_configured_utterance_limit(monkeypatch, max_utterance_seconds):
+    assist, pipeline, _, _ = _assist_ctx()
+    monkeypatch.setattr(assist, "Vad", _OvereagerVad)
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    elapsed = 0
+    monkeypatch.setattr(loop, "time", lambda: real_time() + elapsed)
+    captured = []
+
+    async def recognize(hass, *, stt_stream, **kwargs):
+        captured.extend([chunk async for chunk in stt_stream])
+
+    pipeline.async_pipeline_from_audio_stream.side_effect = recognize
+    bridge = assist.AssistBridge(
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        sample_rate=16000,
+        max_turns=1,
+        silence_seconds=0.1,
+        max_utterance_seconds=max_utterance_seconds,
+    )
+    bridge.start()
+    try:
+        await wait_for(lambda: bridge._listening)
+        speech = b"\x00\x10" * 16000
+        for elapsed in range(70):
+            bridge.write(speech)
+            await asyncio.sleep(0)
+            if bridge.session_task.done():
+                break
+
+        if max_utterance_seconds == 2:
+            expected = speech * 2
+        else:
+            assert not bridge.session_task.done()
+            pause = bytes(3200)
+            bridge.write(pause)
+            expected = speech * 70 + pause
+
+        await asyncio.wait_for(bridge.session_task, 1)
+        assert b"".join(captured) == expected
+        assert bridge._turn_error is None
+    finally:
+        bridge.close()
+
+
+@pytest.mark.parametrize("close_before_stt", [False, True])
+async def test_assist_without_capture_limit_times_out_stalled_stt_after_audio(
+    monkeypatch, close_before_stt
+):
+    assist, pipeline, _, _ = _assist_ctx()
+    monkeypatch.setattr(assist, "Vad", _OvereagerVad)
+    monkeypatch.setattr(assist, "_STT_TIMEOUT_SECONDS", 0.02)
+    started = asyncio.Event()
+
+    async def stall(hass, **kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    pipeline.async_pipeline_from_audio_stream.side_effect = stall
+    bridge = assist.AssistBridge(
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        sample_rate=16000,
+        max_turns=1,
+        silence_seconds=0.1,
+        max_utterance_seconds=0,
+    )
+    bridge.start()
+    try:
+        await wait_for(lambda: bridge._listening)
+        bridge.write(b"\x00\x10" * 160 * 10)
+        if not close_before_stt:
+            await started.wait()
+        bridge.write(bytes(3200))
+        await asyncio.wait_for(bridge.session_task, 1)
+        assert started.is_set()
+        assert bridge._turn_error == "sip-stt-timeout"
+    finally:
+        bridge.close()
+
+
 async def test_assist_stt_deadline_excludes_the_intent_stage(monkeypatch):
     assist, pipeline, events, event = _assist_ctx()
     monkeypatch.setattr(assist, "_STT_TIMEOUT_SECONDS", 0.02)

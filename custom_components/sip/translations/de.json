@@ -299,6 +299,10 @@
           "name": "Stille-Zeitlimit",
           "description": "Dauer der Sprechpause in Sekunden, nach der ein Sprachbefehl endet. Standard: 0,7."
         },
+        "max_utterance_seconds": {
+          "name": "Maximale Äußerungsdauer",
+          "description": "Maximale Dauer der Audioaufnahme pro Äußerung in Sekunden. 0 deaktiviert die Begrenzung."
+        },
         "noise_suppression": {
           "name": "Rauschunterdrückung",
           "description": "Stärke der Rauschunterdrückung für Anruferaudio (0 = aus, 4 = max). Hilft bei verrauschten Schmalband-G.711-Leitungen."
