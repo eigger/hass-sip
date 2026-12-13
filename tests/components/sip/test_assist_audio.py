@@ -35,9 +35,16 @@ async def test_assist_silent_turns_skip_recognition(monkeypatch, send_audio):
     monkeypatch.setattr(assist, "Vad", Vad)
     monkeypatch.setattr(assist, "_SPEECH_START_TIMEOUT_SECONDS", 0.04)
     done = MagicMock()
+    play_source = MagicMock()
     bridge = assist.AssistBridge(
-        MagicMock(), MagicMock(), done, sample_rate=16000, max_silent_turns=2
+        MagicMock(),
+        play_source,
+        done,
+        sample_rate=16000,
+        max_silent_turns=2,
+        turn_tone=True,
     )
+    play_source.side_effect = lambda _: bridge.on_playback_done()
     bridge.start()
     random_source = random.Random(0)
     for turn in (1, 2):
@@ -50,6 +57,7 @@ async def test_assist_silent_turns_skip_recognition(monkeypatch, send_audio):
     await asyncio.wait_for(bridge.session_task, 1)
     pipeline.async_pipeline_from_audio_stream.assert_not_awaited()
     assert bridge._turn_index == 2
+    play_source.assert_called_once()
     done.assert_called_once()
 
 
@@ -99,6 +107,87 @@ async def test_assist_greeting_leaves_time_for_a_first_question(
         bridge.write(b"\x00\x12" * 160 * 10)
         await asyncio.wait_for(bridge.session_task, 1)
         pipeline.async_pipeline_from_audio_stream.assert_awaited_once()
+        done.assert_called_once()
+    finally:
+        bridge.close()
+
+
+@pytest.mark.parametrize("caller_responds", [True, False])
+async def test_assist_keeps_listening_after_empty_followup(
+    monkeypatch, caller_responds
+):
+    assist, pipeline, events, event = _assist_ctx()
+    monkeypatch.setattr(assist, "Vad", _OvereagerVad)
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    elapsed = 0.0
+    monkeypatch.setattr(loop, "time", lambda: real_time() + elapsed)
+    captured = []
+
+    async def tts_chunks():
+        yield b"RIFF"
+
+    assist.tts.async_get_stream.return_value = MagicMock(async_stream_result=tts_chunks)
+
+    async def recognize(hass, *, stt_stream, event_callback, **kwargs):
+        captured.append(b"".join([chunk async for chunk in stt_stream]))
+        if len(captured) == 2:
+            event_callback(event(events.ERROR, {"code": "stt-no-text-recognized"}))
+            return
+        event_callback(event(events.STT_END, {"stt_output": {"text": "Hello"}}))
+        if len(captured) == 1:
+            event_callback(event(events.TTS_END, {"tts_output": {"token": "reply"}}))
+
+    pipeline.async_pipeline_from_audio_stream.side_effect = recognize
+    play_source = MagicMock()
+    done = MagicMock()
+    bridge = assist.AssistBridge(
+        MagicMock(),
+        play_source,
+        done,
+        sample_rate=16000,
+        max_turns=2,
+        max_silent_turns=1,
+        silence_seconds=0.1,
+        turn_tone=True,
+    )
+    play_source.side_effect = lambda _: loop.call_soon(bridge.on_playback_done)
+    speech = b"\x00\x12" * 160 * 12
+    residual_echo = b"\x00\x10" * 160 * 8
+    pause = bytes(320 * 10)
+
+    bridge.start()
+    try:
+        await wait_for(lambda: bridge._turn_index == 1 and bridge._listening)
+        bridge.write(speech + pause)
+        await wait_for(lambda: bridge._turn_index == 2 and bridge._listening)
+        assert play_source.call_count == 3  # First cue, spoken reply, follow-up cue.
+
+        initial_stream = bridge.audio_stream
+        elapsed += 8
+        bridge.write(residual_echo + pause)
+        await wait_for(lambda: bridge.audio_stream is not initial_stream or done.called)
+        done.assert_not_called()
+        assert bridge._listening
+        assert bridge._turn_index == 2
+        assert captured == [speech + pause, residual_echo + pause]
+        assert play_source.call_count == 3
+
+        if caller_responds:
+            elapsed += 4
+            bridge.write(speech + pause)
+        else:
+            elapsed += 8
+        await asyncio.wait_for(bridge.session_task, 1)
+
+        if caller_responds:
+            assert captured[-1] == speech + pause
+            assert len(captured) == 3
+            assert bridge._turn_error is None
+        else:
+            assert len(captured) == 2
+            assert bridge._turn_error == "sip-no-speech"
+        assert play_source.call_count == 3
         done.assert_called_once()
     finally:
         bridge.close()

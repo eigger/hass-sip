@@ -57,9 +57,8 @@ try:
 except ImportError:
     Vad = None  # type: ignore[misc, assignment]
 
-_SILENT_TURN_ERRORS = frozenset(
-    {"sip-no-speech", "stt-no-text-recognized", "wake-word-timeout"}
-)
+_STT_NO_TEXT = "stt-no-text-recognized"
+_SILENT_TURN_ERRORS = frozenset({"sip-no-speech", _STT_NO_TEXT, "wake-word-timeout"})
 _MAX_CONSECUTIVE_ERRORS = 3
 _ERROR_TURN_BACKOFF_SECONDS = 1.0
 _VAD_MIN_SPEECH_FRAMES = 30  # 300 ms consecutive speech
@@ -205,13 +204,13 @@ class AssistAudioStream(AsyncIterable[bytes]):
         self._end_handle: asyncio.TimerHandle | None = None
         self._closed = False
 
-    async def wait_for_speech(self) -> bool:
-        """Wait for sustained caller speech within a wall-clock budget."""
+    async def wait_for_speech(self, deadline: float) -> bool:
+        """Wait for sustained caller speech until the listening deadline."""
         if self._vad is None:
             self._start_capture()
             return True
         try:
-            async with asyncio.timeout(_SPEECH_START_TIMEOUT_SECONDS):
+            async with asyncio.timeout_at(deadline):
                 await self._speech_started.wait()
         except TimeoutError:
             return False
@@ -773,10 +772,9 @@ class AssistBridge(AudioSink):
                 self._turn_error = None
                 self._continue_conversation = False
                 self._turn_index = turns + 1
-                # Barge-in already has the caller talking; skip the beep so it
-                # does not talk over them. Gap preroll after TTS must not skip
-                # the tone — that cue is for the normal turn boundary.
-                if not self._barge_in_preroll:
+                # Barge-in already has the caller talking. Silent retries
+                # continue the same listening opportunity without a new cue.
+                if not (self._barge_in_preroll or silent_streak):
                     await self._play_turn_tone()
                     if not self._running:
                         break
@@ -795,12 +793,9 @@ class AssistBridge(AudioSink):
                 )
                 self._listening = True
                 try:
-                    if await self.audio_stream.wait_for_speech():
-                        await self._run_audio_pipeline(
-                            pipeline.id, stt_metadata, audio_settings
-                        )
-                    else:
-                        self._turn_error = "sip-no-speech"
+                    await self._listen_for_turn(
+                        pipeline.id, stt_metadata, audio_settings
+                    )
                 finally:
                     self._listening = False
                     self.audio_stream.close()
@@ -876,6 +871,31 @@ class AssistBridge(AudioSink):
                 error_turns,
             )
             self.on_done()
+
+    async def _listen_for_turn(
+        self,
+        pipeline_id: str,
+        stt_metadata: SpeechMetadata,
+        audio_settings: AudioSettings | None,
+    ) -> None:
+        """Give the caller the full window even if recognition returns empty."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _SPEECH_START_TIMEOUT_SECONDS
+        while self._running:
+            if not await self.audio_stream.wait_for_speech(deadline):
+                self._turn_error = "sip-no-speech"
+                return
+            await self._run_audio_pipeline(pipeline_id, stt_metadata, audio_settings)
+            if (
+                self._turn_error != _STT_NO_TEXT
+                or Vad is None
+                or loop.time() >= deadline
+            ):
+                return
+
+            self.audio_stream.close()
+            self.audio_stream = AssistAudioStream(self._silence_timeout)
+            self._turn_error = None
 
     async def _run_audio_pipeline(
         self,
