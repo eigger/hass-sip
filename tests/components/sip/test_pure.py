@@ -5394,7 +5394,8 @@ def _assist_gap_preroll_after_tts(assist_mod, mock_ap, PET, PE, marker: bytes) -
     )
 
     async def run():
-        bridge._barge_in_preroll = bytes(320)  # First turn already has confirmed speech.
+        # The first turn already has confirmed speech.
+        bridge._barge_in_preroll = bytes(320)
         bridge._post_barge_in_capture = True
         bridge.start()
         for _ in range(50):

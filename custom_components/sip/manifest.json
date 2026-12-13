@@ -25,6 +25,6 @@
   "integration_type": "hub",
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/eigger/hass-sip/issues",
-  "requirements": ["audioop-lts==0.2.2", "webrtcvad-wheels==2.0.14.post1"],
+  "requirements": ["webrtcvad-wheels==2.0.14.post1"],
   "version": "3.7.3"
 }
