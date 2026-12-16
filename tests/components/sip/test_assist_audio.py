@@ -426,3 +426,150 @@ async def test_assist_barge_in_rejects_playback_echo_and_accepts_caller(
 
     stop_audio.assert_called_once_with(flush=True)
     assert bridge._barge_in_preroll
+
+
+@pytest.mark.parametrize("finish_before_retry", [True, False])
+async def test_speech_during_empty_stt_finalization(monkeypatch, finish_before_retry):
+    assist, pipeline, events, event = _assist_ctx()
+    monkeypatch.setattr(assist, "Vad", _OvereagerVad)
+    finalizing = asyncio.Event()
+    release = asyncio.Event()
+    captures = []
+
+    async def recognize(hass, *, stt_stream, event_callback, **kwargs):
+        captures.append(b"".join([chunk async for chunk in stt_stream]))
+        if len(captures) == 1:
+            finalizing.set()
+            await release.wait()
+            event_callback(event(events.ERROR, {"code": "stt-no-text-recognized"}))
+        else:
+            event_callback(event(events.STT_END, {"stt_output": {"text": "hello"}}))
+
+    pipeline.async_pipeline_from_audio_stream.side_effect = recognize
+    bridge = assist.AssistBridge(
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        sample_rate=16000,
+        max_turns=1,
+        silence_seconds=0.1,
+    )
+    speech = b"\x00\x10" * 160 * 10
+    question = b"\x00\x20" * 160 * 12
+    pause = bytes(320 * 10)
+    bridge.start()
+    try:
+        await wait_for(lambda: bridge._listening)
+        bridge.write(speech + pause)
+        await asyncio.wait_for(finalizing.wait(), 1)
+        bridge.write(question + (pause if finish_before_retry else b""))
+        release.set()
+        if not finish_before_retry:
+            await wait_for(
+                lambda: pipeline.async_pipeline_from_audio_stream.await_count == 2
+            )
+            bridge.write(pause)
+        await asyncio.wait_for(bridge.session_task, 1)
+        assert captures == [speech + pause, question + pause]
+    finally:
+        bridge.close()
+
+
+async def test_unlimited_capture_bounds_stalled_stt(monkeypatch):
+    assist, pipeline, _, _ = _assist_ctx()
+    monkeypatch.setattr(assist, "Vad", _OvereagerVad)
+    monkeypatch.setattr(assist, "_STT_TIMEOUT_SECONDS", 0.05)
+    entered = asyncio.Event()
+
+    async def stalled(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    pipeline.async_pipeline_from_audio_stream.side_effect = stalled
+    bridge = assist.AssistBridge(
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        sample_rate=16000,
+        max_turns=1,
+        max_utterance_seconds=0,
+    )
+    bridge.start()
+    try:
+        await wait_for(lambda: bridge._listening)
+        speech = b"\x00\x10" * 16000
+        bridge.write(speech)
+        await entered.wait()
+        stream = bridge.audio_stream
+        for _ in range(20):
+            bridge.write(speech)
+        assert stream._queued_bytes <= assist._MAX_UNCONSUMED_BYTES
+        await asyncio.wait_for(bridge.session_task, 1)
+        assert bridge._turn_error == "sip-stt-timeout"
+    finally:
+        bridge.close()
+
+
+async def test_speech_started_before_deadline_finishes_after_empty_result(monkeypatch):
+    assist, pipeline, events, event = _assist_ctx()
+    monkeypatch.setattr(assist, "Vad", _OvereagerVad)
+    monkeypatch.setattr(assist, "_SPEECH_START_TIMEOUT_SECONDS", 0.12)
+    finalizing = asyncio.Event()
+    release = asyncio.Event()
+    captures = []
+
+    async def recognize(hass, *, stt_stream, event_callback, **kwargs):
+        captures.append(b"".join([chunk async for chunk in stt_stream]))
+        if len(captures) == 1:
+            finalizing.set()
+            await release.wait()
+            event_callback(event(events.ERROR, {"code": "stt-no-text-recognized"}))
+        else:
+            event_callback(event(events.STT_END, {"stt_output": {"text": "hello"}}))
+
+    pipeline.async_pipeline_from_audio_stream.side_effect = recognize
+    bridge = assist.AssistBridge(
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        sample_rate=16000,
+        max_turns=1,
+        silence_seconds=0.1,
+    )
+    first = b"\x00\x10" * 160 * 10
+    question = b"\x00\x20" * 160 * 12
+    pause = bytes(320 * 10)
+    bridge.start()
+    try:
+        await wait_for(lambda: bridge._listening)
+        bridge.write(first + pause)
+        await finalizing.wait()
+        bridge.write(question + pause)
+        await asyncio.sleep(0.15)
+        release.set()
+        await asyncio.wait_for(bridge.session_task, 1)
+        assert captures == [first + pause, question + pause]
+    finally:
+        bridge.close()
+
+
+async def test_unlimited_capture_overflow_fails_stream(monkeypatch):
+    assist, _, _, _ = _assist_ctx()
+    monkeypatch.setattr(assist, "Vad", _OvereagerVad)
+    monkeypatch.setattr(assist, "_MAX_UNCONSUMED_BYTES", 3200)
+    stream = assist.AssistAudioStream(max_utterance_seconds=0)
+    stream.feed_audio(b"\x00\x10" * 160 * 20, 16000)
+    with pytest.raises(RuntimeError, match="overflowed"):
+        await anext(stream)
+
+
+async def test_unlimited_capture_overflow_wakes_waiting_consumer(monkeypatch):
+    assist, _, _, _ = _assist_ctx()
+    monkeypatch.setattr(assist, "Vad", None)
+    monkeypatch.setattr(assist, "_MAX_UNCONSUMED_BYTES", 320)
+    stream = assist.AssistAudioStream(max_utterance_seconds=0)
+    consumer = asyncio.create_task(anext(stream))
+    await asyncio.sleep(0)
+    stream.feed_audio(bytes(640), 16000)
+    with pytest.raises(RuntimeError, match="overflowed"):
+        await consumer

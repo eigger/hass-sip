@@ -73,6 +73,7 @@ _monotonic = time.monotonic  # patched in tests without touching the event loop
 _GAP_MIN_SPEECH_FRAMES = 5  # 50 ms consecutive speech
 _PREROLL_BYTES_PER_SECOND = 32000  # 16 kHz s16le mono
 _PREROLL_MAX_BYTES = 16000  # 500 ms @ 16 kHz s16le mono
+_MAX_UNCONSUMED_BYTES = 15 * _PREROLL_BYTES_PER_SECOND
 _PREROLL_SECONDS = _PREROLL_MAX_BYTES / _PREROLL_BYTES_PER_SECOND
 _TX_IDLE_TIMEOUT_SECONDS = 60.0
 _TONE_WAIT_TIMEOUT_SECONDS = 3
@@ -205,11 +206,19 @@ class AssistAudioStream(AsyncIterable[bytes]):
         self._speech_frames = 0
         self._quiet_frames = 0
         self._captured_bytes = 0
+        self._queued_bytes = 0
+        self._overflowed = False
+        self.speech_started_at: float | None = None
         self._capture_deadline = math.inf
         self._last_speech_at = 0.0
         self._end_handle: asyncio.TimerHandle | None = None
         self._end_callback: Callable[[], None] | None = None
         self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        """Whether capture has ended."""
+        return self._closed
 
     async def wait_for_speech(self, deadline: float) -> bool:
         """Wait for sustained caller speech until the listening deadline."""
@@ -221,7 +230,7 @@ class AssistAudioStream(AsyncIterable[bytes]):
                 await self._speech_started.wait()
         except TimeoutError:
             return False
-        return True
+        return self.speech_started_at is not None and self.speech_started_at <= deadline
 
     def feed_audio(self, pcm_le: bytes, sample_rate: int) -> None:
         """Check audio for speech and pass the caller's utterance to Assist."""
@@ -259,7 +268,12 @@ class AssistAudioStream(AsyncIterable[bytes]):
         if not pcm:
             return
         if not self._capture_limit_bytes:
+            if self._queued_bytes + len(pcm) > _MAX_UNCONSUMED_BYTES:
+                self._overflowed = True
+                self.close()
+                return
             self.queue.put_nowait(pcm)
+            self._queued_bytes += len(pcm)
             return
         remaining = self._capture_limit_bytes - self._captured_bytes
         self.queue.put_nowait(pcm[:remaining])
@@ -293,6 +307,7 @@ class AssistAudioStream(AsyncIterable[bytes]):
         loop = asyncio.get_running_loop()
         self._speech_started.set()
         self._last_speech_at = loop.time()
+        self.speech_started_at = self._last_speech_at
         if self._max_utterance_seconds:
             self._capture_deadline = self._last_speech_at + self._max_utterance_seconds
         self._end_capture_if_due()
@@ -339,9 +354,16 @@ class AssistAudioStream(AsyncIterable[bytes]):
 
     async def __anext__(self) -> bytes:
         """Return the next chunk from the queue."""
+        if self._overflowed:
+            raise RuntimeError("SIP audio queue overflowed while waiting for STT")
         if self._closed and self.queue.empty():
             raise StopAsyncIteration
-        if chunk := await self.queue.get():
+        chunk = await self.queue.get()
+        if self._overflowed:
+            raise RuntimeError("SIP audio queue overflowed while waiting for STT")
+        if chunk:
+            if not self._capture_limit_bytes:
+                self._queued_bytes -= len(chunk)
             return chunk
         raise StopAsyncIteration
 
@@ -444,6 +466,7 @@ class AssistBridge(AudioSink):
             self.barge_in = False
 
         self.audio_stream = self._new_audio_stream()
+        self._retry_audio_stream: AssistAudioStream | None = None
         self.session_task: asyncio.Task | None = None
         self._running = True
         self._listening = False
@@ -488,7 +511,12 @@ class AssistBridge(AudioSink):
         """Route echo-filtered caller audio to the current capture phase."""
         pcm_16k = self._to_16k(self._echo_filter.suppress(pcm_le))
         if self._listening:
-            self.audio_stream.feed_audio(pcm_16k, 16000)
+            if self.audio_stream.closed and Vad is not None:
+                if self._retry_audio_stream is None:
+                    self._retry_audio_stream = self._new_audio_stream()
+                self._retry_audio_stream.feed_audio(pcm_16k, 16000)
+            else:
+                self.audio_stream.feed_audio(pcm_16k, 16000)
         elif self._post_barge_in_capture:
             self._append_rx_to_ring(pcm_16k)
         elif (
@@ -520,6 +548,9 @@ class AssistBridge(AudioSink):
         self._running = False
         self._listening = False
         self.audio_stream.close()
+        if self._retry_audio_stream is not None:
+            self._retry_audio_stream.close()
+            self._retry_audio_stream = None
         self._speaking = False
         self._post_barge_in_capture = False
         self._run_tts_token = None
@@ -836,6 +867,9 @@ class AssistBridge(AudioSink):
                 finally:
                     self._listening = False
                     self.audio_stream.close()
+                    if self._retry_audio_stream is not None:
+                        self._retry_audio_stream.close()
+                        self._retry_audio_stream = None
                     # With a reply pending, _play_tts_stream hands the cue over
                     # (or _wait_playback_done stops it). Non-streamed TTS ends
                     # the pipeline before the reply task runs, so stopping here
@@ -923,15 +957,12 @@ class AssistBridge(AudioSink):
                 self._turn_error = "sip-no-speech"
                 return
             await self._run_audio_pipeline(pipeline_id, stt_metadata, audio_settings)
-            if (
-                self._turn_error != _STT_NO_TEXT
-                or Vad is None
-                or loop.time() >= deadline
-            ):
+            if self._turn_error != _STT_NO_TEXT or Vad is None:
                 return
 
             self.audio_stream.close()
-            self.audio_stream = self._new_audio_stream()
+            self.audio_stream = self._retry_audio_stream or self._new_audio_stream()
+            self._retry_audio_stream = None
             self._turn_error = None
 
     async def _run_audio_pipeline(
@@ -1208,7 +1239,11 @@ class AssistBridge(AudioSink):
             if event.data and event.data.get("tts_start_streaming"):
                 self._begin_tts_playback(self._run_tts_token)
         elif event.type == PipelineEventType.STT_END:
+            self._listening = False
             self.audio_stream.close()
+            if self._retry_audio_stream is not None:
+                self._retry_audio_stream.close()
+                self._retry_audio_stream = None
             if self._stt_timeout is not None:
                 self._stt_timeout.reschedule(None)
             LOGGER.debug(
