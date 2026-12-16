@@ -109,12 +109,21 @@ def test_assist_mapping_coerces_values_like_the_service_schema():
         trigger = AsyncMock()
         session = _session(trigger_assist=trigger)
         await session._enter_menu(
-            {"assist": {"max_turns": "3", "barge_in": "false", "silence_seconds": 1}}
+            {
+                "assist": {
+                    "max_turns": "3",
+                    "barge_in": "false",
+                    "silence_seconds": 1,
+                    "max_utterance_seconds": "90",
+                }
+            }
         )
         return trigger
 
     trigger = asyncio.run(run())
-    trigger.assert_awaited_once_with(max_turns=3, barge_in=False, silence_seconds=1.0)
+    trigger.assert_awaited_once_with(
+        max_turns=3, barge_in=False, silence_seconds=1.0, max_utterance_seconds=90
+    )
 
 
 def test_assist_mapping_drops_only_the_invalid_key():

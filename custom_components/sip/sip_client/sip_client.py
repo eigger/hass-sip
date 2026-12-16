@@ -383,6 +383,7 @@ class SipClient:
         self.rtp.media_timeout = float(self.config.media_timeout)
         self.rtp.on_media_timeout = self._on_media_timeout
         self.sink: AudioSink = TeeSink()
+        self.rtp.on_tx_audio = self._on_tx_audio
         self._tx_source_task: asyncio.Task | None = None
         # A cancelled source may still be cleaning up an ffmpeg subprocess.
         # Keep it alive until that cleanup has actually completed.
@@ -2044,6 +2045,9 @@ class SipClient:
             self.sink.write(pcm_le)
         except Exception:  # noqa: BLE001
             _LOGGER.exception("Audio sink error")
+
+    def _on_tx_audio(self, pcm_le: bytes) -> None:
+        self.sink.write_playback(pcm_le)
 
     def _on_rx_dtmf(self, c: str) -> None:
         self._emit("on_dtmf", c)

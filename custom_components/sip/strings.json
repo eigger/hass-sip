@@ -293,11 +293,15 @@
         },
         "barge_in": {
           "name": "Barge-in",
-          "description": "Allow interrupting TTS responses by speaking (requires pymicro_vad; default false; may self-trigger on speakerphones without echo cancellation)."
+          "description": "Allow callers to interrupt TTS by speaking. SIP uses WebRTC VAD and filters playback echo before checking for speech. Defaults to false."
         },
         "silence_seconds": {
           "name": "Silence timeout",
-          "description": "Seconds of silence that end a spoken command. Assist defaults to 0.7; phone lines usually need 1.0-1.5 so callers are not cut off mid-sentence."
+          "description": "Seconds of silence that end a spoken command. Defaults to 0.7."
+        },
+        "max_utterance_seconds": {
+          "name": "Maximum utterance length",
+          "description": "Maximum seconds of audio captured per utterance. Set to 0 to disable the limit."
         },
         "noise_suppression": {
           "name": "Noise suppression",

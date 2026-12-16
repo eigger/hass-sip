@@ -1,8 +1,7 @@
 """sip.* actions on a real Home Assistant: targets, permissions and the Assist gate.
 
-The account is a real config entry registered against the mock PBX. Only the
-Assist pipeline bridge (STT/LLM/TTS engines) is replaced, so the tests observe
-whether the integration would start Assist and with which options.
+The account is a real config entry registered against the mock PBX.
+Tests replace Assist engines or the bridge, depending on the behavior under test.
 """
 
 from __future__ import annotations
@@ -17,6 +16,7 @@ from pytest_homeassistant_custom_component.common import (
     async_capture_events,
 )
 import voluptuous as vol
+from webrtcvad import Vad
 
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import (
@@ -37,7 +37,7 @@ from custom_components.sip.const import (
 )
 from custom_components.sip.ivr import IvrSession
 
-from .common import phone_line, sip_device, wait_for
+from .common import _assist_ctx, phone_line, sip_device, wait_for
 
 
 @pytest.fixture
@@ -79,6 +79,7 @@ async def test_start_assist_forwards_prompts(
             "conversation_id": "existing-conversation",
             "initial_prompt": "Greet the caller",
             "system_prompt": "Keep answers concise",
+            "max_utterance_seconds": 0,
         },
     )
 
@@ -87,12 +88,61 @@ async def test_start_assist_forwards_prompts(
     assert kwargs["conversation_id"] == "existing-conversation"
     assert kwargs["initial_prompt"] == "Greet the caller"
     assert kwargs["system_prompt"] == "Keep answers concise"
+    assert kwargs["max_utterance_seconds"] == 0
     assert kwargs["allow_llm_hangup"] is False
     assert kwargs["interrupt_media"] is True
     # The bridge runs as the account's Assist system user on the SIP device.
     assert kwargs["user_id"] == entry.data["assist_user"]
     assert kwargs["device_id"] == sip_device(hass, entry).id
     assist_bridge.return_value.start.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("hangup_on_end", "max_silent_turns", "expected_turns"),
+    [(True, None, 2), (True, 1, 1), (True, 3, 3), (False, 3, 3)],
+)
+async def test_start_assist_respects_silent_turn_limit(
+    hass: HomeAssistant,
+    init_integration,
+    mock_pbx,
+    monkeypatch,
+    hangup_on_end,
+    max_silent_turns,
+    expected_turns,
+) -> None:
+    assist, pipeline, _, _ = _assist_ctx()
+    monkeypatch.setattr(assist, "Vad", Vad)
+    monkeypatch.setattr(assist, "_SPEECH_START_TIMEOUT_SECONDS", 0.05)
+    entry = init_integration
+    client = entry.runtime_data["client"]
+    target = phone_line(hass, entry)
+    await hass.services.async_call(
+        DOMAIN, "dial", {**target, "number": "200"}, blocking=True
+    )
+    await wait_for(lambda: client.in_call)
+
+    try:
+        options = {**target, "hangup_on_end": hangup_on_end}
+        if max_silent_turns is not None:
+            options["max_silent_turns"] = max_silent_turns
+        await _start_assist(hass, options)
+        bridge = entry.runtime_data["get_assist"]()
+        await asyncio.wait_for(bridge.session_task, 2)
+
+        assert bridge._turn_index == expected_turns
+        assert entry.runtime_data["get_assist"]() is None
+        pipeline.async_pipeline_from_audio_stream.assert_not_awaited()
+        if hangup_on_end:
+            await wait_for(
+                lambda: any(msg.method == "BYE" for msg in mock_pbx.received)
+            )
+            assert not client.in_call
+        else:
+            assert client.in_call
+            assert all(msg.method != "BYE" for msg in mock_pbx.received)
+    finally:
+        if client.in_call:
+            await hass.services.async_call(DOMAIN, "hangup", target, blocking=True)
 
 
 async def test_start_assist_rejects_unknown_caller(

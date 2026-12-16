@@ -117,9 +117,9 @@ def _setup_assist_deps():
         async_pipeline_from_audio_stream=mock_ap.async_pipeline_from_audio_stream,
         tts=mock_tts,
         get_ffmpeg_bin=MagicMock(return_value="/usr/bin/ffmpeg"),
-        # Synthetic PCM is not speech to the real Silero/micro VAD; tests that
+        # Synthetic PCM is not speech to WebRTC VAD; tests that
         # exercise VAD behaviour install their own deterministic stub.
-        MicroVad=None,
+        Vad=None,
     )
     _ASSIST_PATCHER.start()
     global _HELPERS_PATCHER

@@ -293,11 +293,15 @@
         },
         "barge_in": {
           "name": "끼어들기",
-          "description": "TTS 응답 중 말하여 끼어들기 허용 (pymicro_vad 필요; 기본 false; 에코 제거 없는 스피커폰에서 자기 트리거 위험)."
+          "description": "발신자가 말하면 TTS 응답을 중단할 수 있습니다. SIP는 재생 에코를 억제한 뒤 WebRTC VAD로 음성을 감지합니다. 기본값은 false입니다."
         },
         "silence_seconds": {
           "name": "무음 종료 시간",
-          "description": "발화 종료로 판정할 무음 길이(초). Assist 기본값은 0.7이며, 전화선에서는 보통 1.0~1.5가 필요해 말이 중간에 끊기지 않습니다."
+          "description": "음성 명령을 종료하기까지의 무음 시간(초)입니다. 기본값은 0.7입니다."
+        },
+        "max_utterance_seconds": {
+          "name": "최대 발화 길이",
+          "description": "발화 한 번에 캡처할 수 있는 최대 오디오 길이(초)입니다. 0으로 설정하면 제한을 해제합니다."
         },
         "noise_suppression": {
           "name": "잡음 억제",
