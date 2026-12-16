@@ -376,8 +376,9 @@ def test_assist_discards_stale_turn_gap_speech(monkeypatch, end):
 
 
 @pytest.mark.parametrize("codec", [codecs.DEFAULT, codecs.G722])
+@pytest.mark.parametrize("caller_amplitude", [1800, 9000])
 async def test_assist_barge_in_rejects_playback_echo_and_accepts_caller(
-    monkeypatch, codec
+    monkeypatch, codec, caller_amplitude
 ):
     assist, _, _, _ = _assist_ctx()
 
@@ -415,7 +416,7 @@ async def test_assist_barge_in_rejects_playback_echo_and_accepts_caller(
             incoming = echo
         else:
             incoming = audioop.add(
-                echo, _noise(random_source, frame_bytes // 2, 9000), 2
+                echo, _noise(random_source, frame_bytes // 2, caller_amplitude), 2
             )
         if codec is codecs.DEFAULT:
             incoming = decode(encode(incoming))
@@ -573,3 +574,19 @@ async def test_unlimited_capture_overflow_wakes_waiting_consumer(monkeypatch):
     stream.feed_audio(bytes(640), 16000)
     with pytest.raises(RuntimeError, match="overflowed"):
         await consumer
+
+
+def test_echo_filter_preserves_quieter_caller():
+    """A caller talking over playback must survive echo suppression."""
+    from custom_components.sip.assist_audio import PlaybackEchoFilter
+
+    random_source = random.Random(41)
+    echo_filter = PlaybackEchoFilter(8000)
+    frames = [_noise(random_source, 160, 12000) for _ in range(37)]
+    for frame in frames:
+        echo_filter.add_playback(frame)
+    echo = audioop.mul(frames[-6], 2, 0.5)
+    caller = _noise(random_source, 160, 2500)
+    result = echo_filter.suppress(audioop.add(echo, caller, 2))
+    assert audioop.rms(result, 2) > 0
+    assert audioop.rms(audioop.add(result, audioop.mul(caller, 2, -1), 2), 2) < 100

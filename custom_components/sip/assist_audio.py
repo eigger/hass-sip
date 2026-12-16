@@ -14,6 +14,9 @@ _ECHO_HISTORY_SECONDS = 0.75
 _ECHO_SEARCH_RATE = 8000
 _MAX_TX_GAP_SECONDS = 0.06
 _MAX_ECHO_RESIDUAL_RATIO = 0.55
+# Suppress low-level codec distortion while preserving stronger near-end audio.
+_MIN_CALLER_RESIDUAL_RMS = 400
+_MIN_CALLER_RESIDUAL_RATIO = 0.15
 
 
 class Vad(Protocol):
@@ -106,7 +109,12 @@ class PlaybackEchoFilter:
                 continue
             gain = audioop.findfactor(pcm, match)
             residual = audioop.add(pcm, audioop.mul(match, 2, -gain), 2)
-            if audioop.rms(residual, 2) <= level * _MAX_ECHO_RESIDUAL_RATIO:
+            residual_rms = audioop.rms(residual, 2)
+            if residual_rms <= level * _MAX_ECHO_RESIDUAL_RATIO:
+                if residual_rms >= max(
+                    _MIN_CALLER_RESIDUAL_RMS, level * _MIN_CALLER_RESIDUAL_RATIO
+                ):
+                    return residual
                 return bytes(len(pcm))
         return pcm
 
