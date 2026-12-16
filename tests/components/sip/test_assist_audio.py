@@ -376,8 +376,9 @@ def test_assist_discards_stale_turn_gap_speech(monkeypatch, end):
 
 
 @pytest.mark.parametrize("codec", [codecs.DEFAULT, codecs.G722])
+@pytest.mark.parametrize("caller_amplitude", [1800, 9000])
 async def test_assist_barge_in_rejects_playback_echo_and_accepts_caller(
-    monkeypatch, codec
+    monkeypatch, codec, caller_amplitude
 ):
     assist, _, _, _ = _assist_ctx()
 
@@ -415,7 +416,7 @@ async def test_assist_barge_in_rejects_playback_echo_and_accepts_caller(
             incoming = echo
         else:
             incoming = audioop.add(
-                echo, _noise(random_source, frame_bytes // 2, 9000), 2
+                echo, _noise(random_source, frame_bytes // 2, caller_amplitude), 2
             )
         if codec is codecs.DEFAULT:
             incoming = decode(encode(incoming))
@@ -573,3 +574,81 @@ async def test_unlimited_capture_overflow_wakes_waiting_consumer(monkeypatch):
     stream.feed_audio(bytes(640), 16000)
     with pytest.raises(RuntimeError, match="overflowed"):
         await consumer
+
+
+def test_echo_filter_preserves_quieter_caller():
+    """A caller talking over playback must survive echo suppression."""
+    from custom_components.sip.assist_audio import PlaybackEchoFilter
+
+    random_source = random.Random(41)
+    echo_filter = PlaybackEchoFilter(8000)
+    frames = [_noise(random_source, 160, 12000) for _ in range(37)]
+    for frame in frames:
+        echo_filter.add_playback(frame)
+    echo = audioop.mul(frames[-6], 2, 0.5)
+    caller = _noise(random_source, 160, 2500)
+    result = echo_filter.suppress(audioop.add(echo, caller, 2))
+    assert audioop.rms(result, 2) > 0
+    assert audioop.rms(audioop.add(result, audioop.mul(caller, 2, -1), 2), 2) < 100
+
+
+@pytest.mark.parametrize("codec", [codecs.DEFAULT, codecs.G722])
+@pytest.mark.parametrize("reflection_gain", [0.24, 0.6])
+@pytest.mark.parametrize("with_caller", [False, True])
+async def test_multiple_echo_paths_keep_caller_and_reject_echo(
+    monkeypatch, codec, reflection_gain, with_caller
+):
+    """Two delayed playback copies should not cause barge-in by themselves."""
+    assist, _, _, _ = _assist_ctx()
+    monkeypatch.setattr(assist, "Vad", _OvereagerVad)
+    random_source = random.Random(175)
+    stop_audio = MagicMock()
+    bridge = assist.AssistBridge(
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        sample_rate=codec.sample_rate,
+        barge_in=True,
+        stop_audio_fn=stop_audio,
+    )
+    bridge._speaking = True
+    bridge._tts_armed_at = assist._monotonic() - 3
+    frame_bytes = codec.pcm_frame_bytes
+    frames = [_noise(random_source, frame_bytes // 2, 12000) for _ in range(70)]
+    encode, decode = codec.new_encoder(), codec.new_decoder()
+    for index, frame in enumerate(frames):
+        bridge.write_playback(frame)
+        if index < 7:
+            continue
+        direct = audioop.mul(frames[index - 5], 2, 0.7)
+        reflection = audioop.mul(frames[index - 7], 2, reflection_gain)
+        received = audioop.add(direct, reflection, 2)
+        if with_caller:
+            received = audioop.add(
+                received, _noise(random_source, frame_bytes // 2, 2500), 2
+            )
+        if codec is codecs.DEFAULT:
+            received = decode(encode(received))
+        bridge.write(received)
+    if with_caller:
+        stop_audio.assert_called_once_with(flush=True)
+    else:
+        stop_audio.assert_not_called()
+
+
+def test_g722_odd_sample_alignment_uses_best_match():
+    """A poor even alignment must not mask the exact odd alignment."""
+    from custom_components.sip.assist_audio import PlaybackEchoFilter
+
+    random_source = random.Random(193)
+    echo_filter = PlaybackEchoFilter(16000)
+    samples = []
+    level = 0.0
+    for _ in range(6400):
+        level = 0.1 * random_source.randint(-22000, 22000) + 0.9 * level
+        samples.append(int(level))
+    playback = struct.pack("<6400h", *samples)
+    for offset in range(0, len(playback), 640):
+        echo_filter.add_playback(playback[offset : offset + 640])
+    echo = audioop.mul(playback[6402:7042], 2, 0.5)
+    assert echo_filter.suppress(echo) == bytes(len(echo))

@@ -14,6 +14,9 @@ _ECHO_HISTORY_SECONDS = 0.75
 _ECHO_SEARCH_RATE = 8000
 _MAX_TX_GAP_SECONDS = 0.06
 _MAX_ECHO_RESIDUAL_RATIO = 0.55
+# Suppress low-level codec distortion while preserving stronger near-end audio.
+_MIN_CALLER_RESIDUAL_RMS = 400
+_MIN_CALLER_RESIDUAL_RATIO = 0.15
 
 
 class Vad(Protocol):
@@ -78,7 +81,7 @@ class PlaybackEchoFilter:
         return audioop.ratecv(pcm, 2, 1, self._sample_rate, _ECHO_SEARCH_RATE, None)[0]
 
     def suppress(self, pcm: bytes) -> bytes:
-        """Replace echo-dominated PCM with silence of the same duration."""
+        """Suppress playback echo while retaining meaningful caller audio."""
         if (
             not pcm
             or len(self._history) < len(pcm)
@@ -89,7 +92,61 @@ class PlaybackEchoFilter:
         level = audioop.rms(pcm, 2)
         if level < _MIN_SPEECH_RMS:
             return pcm
+        first = self._best_residual(pcm)
+        if first is None:
+            return pcm
+        residual, first_match = first
+        residual_rms = audioop.rms(residual, 2)
+
+        # A second reflected playback path can remain after the direct echo.
+        # Check both paths before classifying the frame: either path alone
+        # can leave too much energy for the frame to qualify as echo.
+        caller_threshold = max(
+            _MIN_CALLER_RESIDUAL_RMS, level * _MIN_CALLER_RESIDUAL_RATIO
+        )
+        if residual_rms >= caller_threshold:
+            second = self._best_residual(residual)
+            if second is not None:
+                second_residual, second_match = second
+                second_rms = audioop.rms(second_residual, 2)
+                if second_rms <= residual_rms * _MAX_ECHO_RESIDUAL_RATIO:
+                    # Fit both references together so correlated playback in
+                    # one path does not bias the gain of the other.
+                    first_to_second = audioop.findfactor(first_match, second_match)
+                    second_to_first = audioop.findfactor(second_match, first_match)
+                    denominator = 1 - first_to_second * second_to_first
+                    if denominator > 0.01:
+                        pcm_to_first = audioop.findfactor(pcm, first_match)
+                        pcm_to_second = audioop.findfactor(pcm, second_match)
+                        first_gain = (
+                            pcm_to_first - pcm_to_second * second_to_first
+                        ) / denominator
+                        second_gain = (
+                            pcm_to_second - pcm_to_first * first_to_second
+                        ) / denominator
+                        residual = audioop.add(
+                            audioop.add(
+                                pcm, audioop.mul(first_match, 2, -first_gain), 2
+                            ),
+                            audioop.mul(second_match, 2, -second_gain),
+                            2,
+                        )
+                        residual_rms = audioop.rms(residual, 2)
+                    else:
+                        residual = second_residual
+                        residual_rms = second_rms
+
+        if residual_rms > level * _MAX_ECHO_RESIDUAL_RATIO:
+            return pcm
+        if residual_rms >= caller_threshold:
+            return residual
+        return bytes(len(pcm))
+
+    def _best_residual(self, pcm: bytes) -> tuple[bytes, bytes] | None:
+        """Find the playback alignment producing the lowest residual energy."""
         history = memoryview(self._search_history)
+        best_residual = None
+        best_rms = float("inf")
         # Search at 8 kHz, checking both sample alignments on G.722.
         for phase in range(0, 2 * self._stride, 2):
             sample = self._for_search(pcm[phase:])
@@ -106,9 +163,13 @@ class PlaybackEchoFilter:
                 continue
             gain = audioop.findfactor(pcm, match)
             residual = audioop.add(pcm, audioop.mul(match, 2, -gain), 2)
-            if audioop.rms(residual, 2) <= level * _MAX_ECHO_RESIDUAL_RATIO:
-                return bytes(len(pcm))
-        return pcm
+            residual_rms = audioop.rms(residual, 2)
+            if residual_rms == 0:
+                return residual, match
+            if residual_rms < best_rms:
+                best_residual = (residual, match)
+                best_rms = residual_rms
+        return best_residual
 
     @staticmethod
     def _find_echo(history: memoryview, sample: bytes) -> int | None:
