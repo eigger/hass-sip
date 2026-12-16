@@ -92,31 +92,57 @@ class PlaybackEchoFilter:
         level = audioop.rms(pcm, 2)
         if level < _MIN_SPEECH_RMS:
             return pcm
-        residual = self._best_residual(pcm)
-        if residual is None:
+        first = self._best_residual(pcm)
+        if first is None:
             return pcm
+        residual, first_match = first
         residual_rms = audioop.rms(residual, 2)
-        if residual_rms > level * _MAX_ECHO_RESIDUAL_RATIO:
-            return pcm
 
         # A second reflected playback path can remain after the direct echo.
-        # Remove it only if it independently matches the playback history.
+        # Check both paths before classifying the frame: either path alone
+        # can leave too much energy for the frame to qualify as echo.
         caller_threshold = max(
             _MIN_CALLER_RESIDUAL_RMS, level * _MIN_CALLER_RESIDUAL_RATIO
         )
         if residual_rms >= caller_threshold:
             second = self._best_residual(residual)
             if second is not None:
-                second_rms = audioop.rms(second, 2)
+                second_residual, second_match = second
+                second_rms = audioop.rms(second_residual, 2)
                 if second_rms <= residual_rms * _MAX_ECHO_RESIDUAL_RATIO:
-                    residual = second
-                    residual_rms = second_rms
+                    # Fit both references together so correlated playback in
+                    # one path does not bias the gain of the other.
+                    first_to_second = audioop.findfactor(first_match, second_match)
+                    second_to_first = audioop.findfactor(second_match, first_match)
+                    denominator = 1 - first_to_second * second_to_first
+                    if denominator > 0.01:
+                        pcm_to_first = audioop.findfactor(pcm, first_match)
+                        pcm_to_second = audioop.findfactor(pcm, second_match)
+                        first_gain = (
+                            pcm_to_first - pcm_to_second * second_to_first
+                        ) / denominator
+                        second_gain = (
+                            pcm_to_second - pcm_to_first * first_to_second
+                        ) / denominator
+                        residual = audioop.add(
+                            audioop.add(
+                                pcm, audioop.mul(first_match, 2, -first_gain), 2
+                            ),
+                            audioop.mul(second_match, 2, -second_gain),
+                            2,
+                        )
+                        residual_rms = audioop.rms(residual, 2)
+                    else:
+                        residual = second_residual
+                        residual_rms = second_rms
 
+        if residual_rms > level * _MAX_ECHO_RESIDUAL_RATIO:
+            return pcm
         if residual_rms >= caller_threshold:
             return residual
         return bytes(len(pcm))
 
-    def _best_residual(self, pcm: bytes) -> bytes | None:
+    def _best_residual(self, pcm: bytes) -> tuple[bytes, bytes] | None:
         """Find the playback alignment producing the lowest residual energy."""
         history = memoryview(self._search_history)
         best_residual = None
@@ -139,9 +165,9 @@ class PlaybackEchoFilter:
             residual = audioop.add(pcm, audioop.mul(match, 2, -gain), 2)
             residual_rms = audioop.rms(residual, 2)
             if residual_rms == 0:
-                return residual
+                return residual, match
             if residual_rms < best_rms:
-                best_residual = residual
+                best_residual = (residual, match)
                 best_rms = residual_rms
         return best_residual
 

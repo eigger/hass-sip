@@ -593,9 +593,10 @@ def test_echo_filter_preserves_quieter_caller():
 
 
 @pytest.mark.parametrize("codec", [codecs.DEFAULT, codecs.G722])
+@pytest.mark.parametrize("reflection_gain", [0.24, 0.6])
 @pytest.mark.parametrize("with_caller", [False, True])
 async def test_multiple_echo_paths_keep_caller_and_reject_echo(
-    monkeypatch, codec, with_caller
+    monkeypatch, codec, reflection_gain, with_caller
 ):
     """Two delayed playback copies should not cause barge-in by themselves."""
     assist, _, _, _ = _assist_ctx()
@@ -620,7 +621,7 @@ async def test_multiple_echo_paths_keep_caller_and_reject_echo(
         if index < 7:
             continue
         direct = audioop.mul(frames[index - 5], 2, 0.7)
-        reflection = audioop.mul(frames[index - 7], 2, 0.24)
+        reflection = audioop.mul(frames[index - 7], 2, reflection_gain)
         received = audioop.add(direct, reflection, 2)
         if with_caller:
             received = audioop.add(
