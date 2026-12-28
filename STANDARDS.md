@@ -1,9 +1,9 @@
 # 적용한 공통 규칙
 
-- 표준: https://github.com/eigger/hass-repo-standards/tree/v1.3.3
-- 참조 커밋 SHA: 39463345df66063305065891c32b184c41cfadc4
-- Standards release: v1.3.3
-- Resolved standards SHA: 39463345df66063305065891c32b184c41cfadc4
+- 표준: https://github.com/eigger/hass-repo-standards/tree/v1.4.0
+- 참조 커밋 SHA: fea0ccb1a8457672a21750ed84c27fb1875742f5
+- Standards release: v1.4.0
+- Resolved standards SHA: fea0ccb1a8457672a21750ed84c27fb1875742f5
 - 최초 채택: 2026-10-18, [PR #105](https://github.com/eigger/hass-sip/pull/105) / 병합 a960d49
 - 재검토: 2026-10-22, 공용 템플릿·CI 갱신 및 확인된 HACS Default 반영 (로컬 변경, 원격 CI 미실행)
 - profile: integration / ha
